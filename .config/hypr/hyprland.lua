@@ -29,7 +29,10 @@ hl.env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
 
 hl.config({
     debug = {
-        disable_logs = false,
+        -- logs live in $XDG_RUNTIME_DIR (RAM); a modeset error loop on YST grew
+        -- hyprland.log to 3.2 GB, filled /run/user and broke systemd-run.
+        -- Set to false temporarily when debugging Hyprland.
+        disable_logs = true,
     },
     cursor = {
         no_hardware_cursors = true,
