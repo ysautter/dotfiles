@@ -29,7 +29,9 @@ enter() { # go to workspace "agents" (on_created_empty launches the hub if neede
 hub_client() { # tty of the hub's tmux client (a descendant of the hub kitty); waits up to 5 s
     local kpid client
     for _ in $(seq 50); do
-        kpid=$(hyprctl -j clients | jq -r '.[] | select(.class=="agents-hub") | .pid' | head -1)
+        # only the hub on workspace "agents" (a stray hub moved elsewhere must never be used)
+        kpid=$(hyprctl -j clients |
+            jq -r '.[] | select(.class=="agents-hub" and .workspace.name=="agents") | .pid' | head -1)
         if [[ -n $kpid ]]; then
             client=$(tmux list-clients -F '#{client_pid} #{client_tty}' 2>/dev/null |
                 while read -r pid tty; do

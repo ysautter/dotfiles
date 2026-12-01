@@ -376,6 +376,17 @@ hl.bind("SUPER + minus",       hl.dsp.workspace.toggle_special())
 local hub = term .. " --class agents-hub -e " .. home .. "/.local/bin/agents-hub attach"
 hl.workspace_rule({ workspace = "name:agents", on_created_empty = hub })
 hl.window_rule({ match = { class = "agents-hub" }, workspace = "name:agents silent" })
+-- The hub is pinned to "agents": moving it elsewhere (SUPER+SHIFT+<n>, drag, ...) is undone.
+-- Otherwise the emptied "agents" would spawn a second hub and pick/go would target the stray one.
+hl.on("window.move_to_workspace", function(w)
+    if not (w and w.class == "agents-hub" and w.workspace and w.workspace.name ~= "agents") then return end
+    local addr = "address:" .. w.address
+    hl.timer(function()
+        hl.dispatch(hl.dsp.window.move({ workspace = "name:agents", follow = false, window = addr }))
+        hl.dispatch(hl.dsp.focus({ workspace = "name:agents", on_current_monitor = true }))
+    end, { timeout = 50, type = "oneshot" })
+    hl.exec_cmd("notify-send -t 2000 agents-hub 'The hub stays on the agents workspace'")
+end)
 
 hl.curve("hubEaseOut", { type = "bezier", points = { {0.23, 1}, {0.32, 1} } }) -- easeOutQuint
 local wsAnimDefault = { leaf = "workspaces", enabled = true, speed = 3, bezier = "default", style = "slidefade" }
