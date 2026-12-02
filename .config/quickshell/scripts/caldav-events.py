@@ -20,8 +20,13 @@ tells which ones are all-day (expansion turns dates into UTC date-times).
 Config "calendar": {url, calendars[], exclude[], colors{name: "#rrggbb"}};
 url and credentials default to the "tasks" section (same server).
 Output: {"events": [{uid, href, etag, summary, location, description, url,
-calendar, color, allDay, recurring, start, end}], "calendars": [{name, color}]}. Timed events have
-start/end in epoch ms; all-day events "YYYY-MM-DD" with an exclusive end.
+calendar, color, allDay, recurring, locked, start, end}], "calendars": [{name, color}],
+"warning"?}. Timed events have start/end in epoch ms; all-day events "YYYY-MM-DD"
+with an exclusive end. locked = reason the event is read-only ("" = editable).
+
+Work calendars (config "work", scripts/ews.py) are merged in; their hrefs start
+with "ews:" and writes go there. If one source fails, the other's events are
+still listed and the error comes back as "warning".
 """
 import json
 import sys
@@ -31,6 +36,7 @@ import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import ews
 import qsconf
 from caldav import (NS, Client, Fail, block, cached_calendars, components, escape, href_of,
                     parse_dt, parse_duration, serialize, set_props, split_prop, unescape,
@@ -161,22 +167,61 @@ def events_of(cli, cal, start, end):
     return out
 
 
-def cmd_list(cli, cfg, first, days):
-    # local midnight -> UTC range for the query
-    start = datetime(first.year, first.month, first.day).astimezone().astimezone(timezone.utc)
-    end = start + timedelta(days=days)
+def caldav_list(cli, cfg, start, end):
     try:
         cals = selected(cli, cfg)
         events = [e for c in cals for e in events_of(cli, c, start, end)]
     except Fail:
         cals = selected(cli, cfg, refresh=True)     # cached calendar URLs may be stale
         events = [e for c in cals for e in events_of(cli, c, start, end)]
+    for e in events:
+        e.setdefault("locked", "")
+    return events, [{"name": c["name"], "color": c["color"]} for c in cals]
+
+
+def cmd_list(cfg, first, days):
+    # local midnight -> UTC range for the query
+    start = datetime(first.year, first.month, first.day).astimezone().astimezone(timezone.utc)
+    end = start + timedelta(days=days)
+    events, cals, errors, sources = [], [], [], 0
+    if cfg.get("url"):
+        sources += 1
+        try:
+            ev, cl = caldav_list(Client(cfg), cfg, start, end)
+            events += ev
+            cals += cl
+        except Fail as e:
+            errors.append(str(e))
+    if ews.configured():
+        sources += 1
+        try:
+            ev, cl = ews.events(ews.Client(ews.config()), start, end)
+            events += ev
+            cals += cl
+        except Fail as e:
+            errors.append(str(e))
+    if not sources:
+        raise Fail("no calendar configured (tasks.url / calendar.url or work.url)")
+    if errors and len(errors) == sources:
+        raise Fail("; ".join(errors))
     key = lambda e: (e["start"] if e["allDay"] else
                      datetime.fromtimestamp(e["start"] / 1000).date().isoformat(),
                      not e["allDay"], str(e["start"]), e["summary"].lower())
     events.sort(key=key)
-    return {"events": events, "from": first.isoformat(), "days": days,
-            "calendars": [{"name": c["name"], "color": c["color"]} for c in cals]}
+    out = {"events": events, "from": first.isoformat(), "days": days, "calendars": cals}
+    if errors:
+        out["warning"] = "; ".join(errors)
+    return out
+
+
+def work_calendar(name):
+    """the work calendar with this name, or None"""
+    if not name or not ews.configured():
+        return None
+    if not name.lower().startswith(ews.config().get("label", "Work").lower()):
+        return None                             # avoid a server round trip for own calendars
+    cals = ews.Client(ews.config()).calendars()
+    return next((c for c in cals if c["name"].lower() == name.lower()), None)
 
 
 # ---- writing ------------------------------------------------------------------------
@@ -282,22 +327,30 @@ def cmd_restore(cli, href, ics):
 def main():
     cfg = config()
     args = sys.argv[1:] or ["list"]
+    work = lambda: ews.Client(ews.config())
     try:
-        cli = Client(cfg)
         if args[0] == "list":
             first = date.fromisoformat(args[1]) if len(args) > 1 else date.today()
             days = max(1, min(int(args[2]) if len(args) > 2 else 28, 400))
-            out = cmd_list(cli, cfg, first, days)
+            out = cmd_list(cfg, first, days)
         elif args[0] == "calendars":
-            out = {"calendars": selected(cli, cfg, refresh=True)}
+            out = {"calendars": (selected(Client(cfg), cfg, refresh=True) if cfg.get("url") else []) +
+                   (work().calendars(refresh=True) if ews.configured() else [])}
         elif args[0] == "create" and len(args) > 1:
-            out = cmd_create(cli, cfg, json.loads(args[1]))
+            data = json.loads(args[1])
+            name = data.get("calendar") or cfg.get("defaultCalendar") or ""
+            if work_calendar(name) or not cfg.get("url"):
+                out = ews.create_event(work(), name or ews.config().get("label", "Work"), data)
+            else:
+                out = cmd_create(Client(cfg), cfg, data)
         elif args[0] == "update" and len(args) > 2:
-            out = cmd_update(cli, args[1], json.loads(args[2]))
+            out = ews.update_event(work(), args[1], json.loads(args[2])) if ews.is_work(args[1]) \
+                else cmd_update(Client(cfg), args[1], json.loads(args[2]))
         elif args[0] == "delete" and len(args) > 1:
-            out = cmd_delete(cli, args[1])
+            out = ews.delete_event(work(), args[1]) if ews.is_work(args[1]) else cmd_delete(Client(cfg), args[1])
         elif args[0] == "restore" and len(args) > 2:
-            out = cmd_restore(cli, args[1], args[2])
+            out = ews.restore_event(work(), args[2]) if ews.is_work(args[1]) \
+                else cmd_restore(Client(cfg), args[1], args[2])
         else:
             raise Fail(__doc__)
     except Fail as e:

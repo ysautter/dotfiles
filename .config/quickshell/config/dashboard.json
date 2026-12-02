@@ -61,6 +61,16 @@
     "refreshMinutes": 10
   },
 
+  "work": {
+    "_comment": "Work groupware via EWS (scripts/ews.py, Kopano/groupios): its calendars join the Calendar tab, its open tasks the task list. Credentials in private.json (work.username + password/passwordCommand). label: calendar name of the default calendar (others: 'label · folder'). calendars/exclude: folder names; color: default calendar, colors: {name: '#rrggbb'}. Meetings and recurring events are read-only. addTag: quick-add token that puts a task into the work list.",
+    "url": "https://mail.groupios.com",
+    "label": "Work",
+    "color": "#f08a5d",
+    "calendars": [],
+    "exclude": [],
+    "addTag": "+work"
+  },
+
   "gitlab": {
     "_comment": "Work tab: open issues/MRs of a group milestone, who has what (scripts/gitlab-milestone.py). Auth via glab, or token/tokenCommand in private.json. The panel can switch the milestone.",
     "host": "git.groupios.com",

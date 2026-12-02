@@ -11,6 +11,11 @@
 
 Config "tasks": {url, calendar}; credentials "tasks": {username, password} or
 {username, passwordCommand} belong in ~/.local/share/quickshell/private.json.
+
+Open work tasks (config "work", scripts/ews.py) are merged in ("work": true,
+href "ews:..."); complete/reopen route by href. The quick-add tag
+(work.addTag, default "+work") puts a new task into the work list. If one
+source fails, the other's tasks are still listed with a "warning".
 """
 import calendar
 import json
@@ -22,6 +27,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from datetime import date, timedelta, timezone
 
+import ews
 import qsconf
 import caldav
 from caldav import (CACHE_DIR, NS, Client, Fail, calendars, epoch_ms, escape, fold, href_of,
@@ -166,9 +172,33 @@ def cmd_list(cli, cfg):
         t = parse_todo(cal, href_of(r, coll), r.findtext(".//d:getetag", "", NS))
         if t and t["status"] not in ("COMPLETED", "CANCELLED"):
             tasks.append(t)
+    return tasks
+
+
+def cmd_list_all(cfg):
+    tasks, errors, sources = [], [], 0
+    if cfg.get("url"):
+        sources += 1
+        try:
+            tasks += cmd_list(Client(cfg), cfg)
+        except Fail as e:
+            errors.append(str(e))
+    if ews.configured():
+        sources += 1
+        try:
+            tasks += ews.tasks(ews.Client(ews.config()))
+        except Fail as e:
+            errors.append(str(e))
+    if not sources:
+        raise Fail("no task list configured (tasks.url or work.url)")
+    if errors and len(errors) == sources:
+        raise Fail("; ".join(errors))
     big = 1 << 62
     tasks.sort(key=lambda t: (t["due"] or big, t["priority"] or 10, t["summary"].lower()))
-    return {"tasks": tasks, "list": cfg.get("calendar", "Tasks")}
+    out = {"tasks": tasks, "list": cfg.get("calendar", "Tasks")}
+    if errors:
+        out["warning"] = "; ".join(errors)
+    return out
 
 
 def modify(cli, href, fn):
@@ -258,19 +288,30 @@ def cmd_add(cli, cfg, text):
 def main():
     cfg = qsconf.section("tasks")
     args = sys.argv[1:] or ["list"]
+    work = lambda: ews.Client(ews.config())
     try:
-        cli = Client(cfg)
         cmd = args[0]
         if cmd == "list":
-            out = cmd_list(cli, cfg)
+            out = cmd_list_all(cfg)
         elif cmd == "calendars":
-            out = {"calendars": task_lists(cli, cfg.get("url", ""))}
+            out = {"calendars": task_lists(Client(cfg), cfg.get("url", ""))}
+        elif cmd in ("complete", "reopen") and len(args) > 1 and ews.is_work(args[1]):
+            out = ews.set_task_status(work(), args[1], cmd == "complete")
         elif cmd == "complete" and len(args) > 1:
-            out = cmd_complete(cli, cfg, args[1])
+            out = cmd_complete(Client(cfg), cfg, args[1])
         elif cmd == "reopen" and len(args) > 1:
-            out = cmd_reopen(cli, cfg, args[1])
+            out = cmd_reopen(Client(cfg), cfg, args[1])
         elif cmd == "add" and len(args) > 1:
-            out = cmd_add(cli, cfg, " ".join(args[1:]))
+            text = " ".join(args[1:])
+            tag = (ews.config().get("addTag") or "+work").lower()
+            words = text.split()
+            if ews.configured() and (tag in (w.lower() for w in words) or not cfg.get("url")):
+                summary, due, prio = parse_quick(" ".join(w for w in words if w.lower() != tag))
+                if not summary:
+                    raise Fail("empty task")
+                out = ews.add_task(work(), summary, due, prio)
+            else:
+                out = cmd_add(Client(cfg), cfg, text)
         else:
             raise Fail(__doc__)
     except Fail as e:

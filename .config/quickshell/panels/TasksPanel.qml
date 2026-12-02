@@ -59,7 +59,7 @@ Column {
             anchors.fill: input
             verticalAlignment: Text.AlignVCenter
             visible: input.text === ""
-            text: "Add task…  @today @fri @+3  ! = important"
+            text: "Add task…  @today @fri @+3  ! = important" + (DashConfig.work.url ? "  " + (DashConfig.work.addTag ?? "+work") + " = work" : "")
             color: Qt.alpha(Colors.fg, 0.35)
             font.family: Theme.font
             font.pixelSize: Theme.fontSize - 3
@@ -169,9 +169,20 @@ Column {
                         font.pixelSize: Theme.fontSize - 3
                     }
                     Text {
+                        id: workMark
+                        visible: !!row.task.work
+                        anchors.right: due.left
+                        anchors.rightMargin: Theme.s(4)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "\uf0b1"           // briefcase = work task
+                        color: root.dim
+                        font.family: Theme.iconFont
+                        font.pixelSize: Theme.fontSize - 4
+                    }
+                    Text {
                         id: rec
                         visible: row.task.recurring
-                        anchors.right: due.left
+                        anchors.right: workMark.visible ? workMark.left : due.left
                         anchors.rightMargin: Theme.s(4)
                         anchors.verticalCenter: parent.verticalCenter
                         text: "\uf01e"
@@ -182,7 +193,7 @@ Column {
                     Text {
                         anchors.left: box.right
                         anchors.leftMargin: Theme.s(4)
-                        anchors.right: rec.visible ? rec.left : due.left
+                        anchors.right: rec.visible ? rec.left : workMark.visible ? workMark.left : due.left
                         anchors.rightMargin: Theme.s(6)
                         anchors.verticalCenter: parent.verticalCenter
                         text: (row.important ? "! " : "") + row.task.summary

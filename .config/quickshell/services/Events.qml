@@ -6,7 +6,8 @@ import QtQuick
 
 // Calendar events (VEVENT) of the CalDAV calendars (scripts/caldav-events.py).
 // Config "calendar": weeks, workdays, calendars/exclude, colors,
-// refreshMinutes; server + credentials come from "tasks".
+// refreshMinutes; server + credentials come from "tasks". Work calendars
+// ("work", EWS) are merged in by the script; ev.locked = why read-only.
 // Loads a window of days around what is shown (`ensure`) and keeps it fresh.
 // create/update/remove write through the script; remove can be undone.
 Singleton {
@@ -20,7 +21,7 @@ Singleton {
     property string error: ""
     property date updated
     readonly property bool busy: proc.running || actionProc.running
-    readonly property bool configured: !!(DashConfig.calendar.url || DashConfig.tasks.url)
+    readonly property bool configured: !!(DashConfig.calendar.url || DashConfig.tasks.url || DashConfig.work.url)
 
     // ISO weekdays (1 = Monday) that are workdays; the others get shaded
     readonly property var workdays: DashConfig.calendar.workdays ?? [1, 2, 3, 4, 5]
@@ -87,7 +88,7 @@ Singleton {
     function create(data) { return run("create", [JSON.stringify(data)]); }
     function update(ev, data) { return run("update", [ev.href, JSON.stringify(data)]); }
     function remove(ev) {
-        if (!ev || ev.recurring) return "";
+        if (!ev || ev.recurring || ev.locked) return "";
         hidden = hidden.concat([ev.href]);
         return run("remove", [ev.href], ev.summary);
     }
@@ -187,7 +188,7 @@ Singleton {
                     if (!actionProc.running && root.queue.length === 0) root.hidden = [];
                     root.loadedFrom = proc.from;
                     root.loadedTo = root.addDays(new Date(proc.from), proc.days).getTime();
-                    root.error = "";
+                    root.error = j.warning ?? "";     // one source (CalDAV / work) failed
                     root.updated = new Date();
                 } catch (e) { root.error = "calendar: " + e; }
             }

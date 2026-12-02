@@ -5,7 +5,8 @@ import Quickshell.Io
 import QtQuick
 
 // Open tasks (VTODO) of a CalDAV task list (scripts/caldav-tasks.py).
-// Config "tasks": url, calendar; credentials in private.json.
+// Config "tasks": url, calendar; credentials in private.json. Open work tasks
+// ("work", EWS) are merged in by the script (task.work = true).
 Singleton {
     id: root
 
@@ -13,7 +14,7 @@ Singleton {
     property string error: ""
     property date updated
     readonly property bool busy: listProc.running || actionProc.running
-    readonly property bool configured: !!DashConfig.tasks.url
+    readonly property bool configured: !!(DashConfig.tasks.url || DashConfig.work.url)
 
     // undo for the last completed task (a few seconds)
     property var lastDone: null
@@ -96,7 +97,7 @@ Singleton {
                     const j = JSON.parse(text);
                     if (j.error) { root.error = j.error; return; }
                     root.tasks = j.tasks;
-                    root.error = "";
+                    root.error = j.warning ?? "";     // one source (CalDAV / work) failed
                     root.updated = new Date();
                     // actions done: the server list is authoritative again
                     if (!actionProc.running && root.queue.length === 0) root.pending = [];

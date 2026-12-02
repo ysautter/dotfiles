@@ -7,6 +7,12 @@
     "_or": "\"passwordCommand\": \"secret-tool lookup service caldav\" instead of password"
   },
 
+  "work": {
+    "username": "you@company.com",
+    "password": "groupware password",
+    "_or": "\"passwordCommand\": \"secret-tool lookup service work-groupware\" instead of password"
+  },
+
   "markets": {
     "holdings": [
       { "symbol": "A2PKXG", "quantity": 10, "cost": 1000, "name": "FTSE All-World" },

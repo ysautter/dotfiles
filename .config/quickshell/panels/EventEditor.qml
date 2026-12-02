@@ -18,7 +18,7 @@ Column {
     property string calendar: ""       // target calendar of a new event
     property string message: ""        // validation / server error
     property string pending: ""        // id of the running save/delete
-    readonly property bool readOnly: !!ev && ev.recurring
+    readonly property bool readOnly: !!ev && (ev.recurring || !!ev.locked)
     signal closed(date day)            // day to keep the cursor on
 
     readonly property color dim: Qt.alpha(Colors.fg, 0.55)
@@ -182,7 +182,7 @@ Column {
         font.pixelSize: Theme.fontSize - 2
     }
 
-    SectionHeader { text: root.readOnly ? "Event (recurring)" : root.ev ? "Edit event" : "New event" }
+    SectionHeader { text: root.readOnly ? (root.ev.locked ? "Event (meeting)" : "Event (recurring)") : root.ev ? "Edit event" : "New event" }
 
     Field { id: title; width: root.width; placeholder: "Title" }
 
@@ -242,7 +242,7 @@ Column {
         wrapMode: Text.Wrap
         text: root.pending !== "" ? "saving…"
             : root.message !== "" ? root.message
-            : root.readOnly ? "Recurring event – change it in your calendar app." : ""
+            : root.readOnly ? (root.ev.locked || "Recurring event – change it in your calendar app.") : ""
         color: root.message !== "" ? Colors.critical : root.dim
         font.family: Theme.font
         font.pixelSize: Theme.fontSize - 2

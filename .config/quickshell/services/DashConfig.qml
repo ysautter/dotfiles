@@ -27,6 +27,7 @@ Singleton {
     readonly property var gitlab: cfg.gitlab ?? {}
     readonly property var calendar: cfg.calendar ?? {}
     readonly property var mail: cfg.mail ?? {}
+    readonly property var work: cfg.work ?? {}
 
     // bumped whenever a file changes, so services can refetch
     property int generation: 0
