@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Touch-friendly tmux / pi session switcher (made for the phone: Termius, ~42x18).
+
+  tmux-tap          full-screen list of sessions, sized to the current terminal.
+                    Tap a card -> switch to that session (inside tmux: switch-client,
+                    outside: attach). Swipe / wheel scrolls, list refreshes every 2 s.
+  header buttons:   [all] also non-agent sessions   [x] close
+  keys:             j/k or arrows, Enter, 1-9, a = all, q/Esc = quit
+
+Data: tmux session options set by ~/.pi/agent/extensions/agents-hub.ts
+(@agent, @pi_state, @pi_since, @pi_questions, @pi_goal) - same as tmux-pick.
+tmux binding: prefix+F and a tap on the status-left open it as a full-size popup.
+"""
+
+import curses
+import os
+import subprocess
+import sys
+import textwrap
+import time
+
+HUB = "hub"            # placeholder session of the agents hub, never listed
+BUSY_SECS = 5          # pi without the extension: output within N s => working
+REFRESH_MS = 2000
+SEP = "\x1f"
+FIELDS = ["name", "cmd", "act", "path", "att", "agent", "state", "since", "qs", "goal", "title"]
+FMT = SEP.join("#{%s}" % f for f in [
+    "session_name", "pane_current_command", "window_activity", "pane_current_path",
+    "session_attached", "@agent", "@pi_state", "@pi_since", "@pi_questions", "@pi_goal",
+    "pane_title"])
+HOME = os.path.expanduser("~")
+
+
+def tmux(*args):
+    try:
+        return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=3).stdout
+    except Exception:
+        return ""
+
+
+def human(s):
+    s = max(0, int(s))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def sessions(show_all):
+    now = int(time.time())
+    out = []
+    for line in tmux("list-sessions", "-F", FMT).splitlines():
+        p = line.split(SEP)
+        if len(p) != len(FIELDS):
+            continue
+        s = dict(zip(FIELDS, p))
+        if s["name"] == HUB:
+            continue
+        is_pi = s["cmd"] == "pi"
+        if not show_all and s["agent"] != "1" and not is_pi:
+            continue
+        act = int(s["act"] or 0)
+        if is_pi and s["state"]:
+            age = now - int(s["since"] or act)
+            st = {"asking": "asking", "working": "working"}.get(s["state"], "waiting")
+            qs = int(s["qs"] or 0)
+            if qs > 0 and st == "waiting":
+                st = "asking"
+        elif is_pi:
+            age = now - act
+            st = "working" if age < BUSY_SECS else "waiting"
+            qs = 0
+        else:
+            age = now - act
+            st = "exited" if s["agent"] == "1" else "shell"
+            qs = 0
+        goal = s["goal"]
+        t = s["title"]
+        if not goal and is_pi and t.startswith("π - ") and " - " in t[4:]:
+            goal = t[4:].rsplit(" - ", 1)[0]
+        out.append(dict(name=s["name"], state=st, age=age, qs=qs, goal=goal,
+                        cmd=s["cmd"], attached=int(s["att"] or 0) > 0,
+                        path=s["path"].replace(HOME, "~", 1)))
+    out.sort(key=lambda x: x["age"])  # most recent first, like tmux-pick
+    return out
+
+
+ICON = {"asking": "?", "waiting": "●", "working": "◐", "exited": "○", "shell": "○"}
+# colour index in the terminal's ANSI palette (follows the kitty/wallust theme)
+COLOR = {"asking": 3, "waiting": 6, "working": 2, "exited": 8, "shell": 8}
+
+
+class App:
+    def __init__(self, scr):
+        self.scr = scr
+        self.show_all = False
+        self.top = 0          # first visible card
+        self.sel = 0          # keyboard cursor
+        self.cards = []       # [(y0, y1, session)] of the last draw
+        self.buttons = []     # [(y, x0, x1, action)]
+        self.cur = tmux("display", "-p", "#S").strip() if os.environ.get("TMUX") else ""
+        self.data = []
+        self.press = None     # (y, x) of the last button-1 press
+        curses.curs_set(0)
+        curses.use_default_colors()
+        self.pairs = {}
+        self.alt_bg = 236 if curses.COLORS >= 256 else -1
+        for i, c in enumerate(set(COLOR.values()) | {4, 5, 15}, 1):
+            curses.init_pair(i, c, -1)
+            self.pairs[c] = i
+            curses.init_pair(i + 20, c, self.alt_bg)
+        curses.init_pair(40, -1, -1)
+        curses.init_pair(41, -1, self.alt_bg)
+        curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+        # keep the default mouseinterval: with 0, ncurses drops releases that arrive
+        # together with the press (fast taps). Quick tap -> CLICKED, slow -> PRESSED+RELEASED.
+        scr.timeout(REFRESH_MS)
+        scr.keypad(True)
+
+    def col(self, c, alt):
+        return curses.color_pair(self.pairs[c] + (20 if alt else 0))
+
+    def put(self, y, x, s, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            s = s[: w - x - (1 if y == h - 1 else 0)]  # never write the bottom-right cell
+            try:
+                self.scr.addstr(y, x, s, attr)
+            except curses.error:
+                pass
+
+    def card_lines(self, w):
+        """goal lines per card: more when everything fits"""
+        h = self.scr.getmaxyx()[0] - 1
+        n = max(1, len(self.data))
+        for g in (3, 2, 1):
+            if n * (1 + g) <= h:
+                return g
+        return 1
+
+    def draw(self):
+        scr = self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        self.data = sessions(self.show_all)
+        self.sel = min(self.sel, max(0, len(self.data) - 1))
+        n_wait = sum(1 for s in self.data if s["state"] in ("waiting", "asking"))
+        # header
+        self.buttons = []
+        head = f" {len(self.data)} sessions"
+        if n_wait:
+            head += f" · {n_wait} wait"
+        self.put(0, 0, " " * w, curses.A_REVERSE)
+        self.put(0, 0, head, curses.A_REVERSE | curses.A_BOLD)
+        btns = [("[all]" if not self.show_all else "[pi]", "all"), (" [x] ", "quit")]
+        x = w - sum(len(b) + 1 for b, _ in btns)
+        for label, act in btns:
+            self.put(0, x, label, curses.A_REVERSE | curses.A_BOLD)
+            self.buttons.append((0, x - 1, x + len(label) + 1, act))
+            x += len(label) + 1
+        # cards
+        g = self.card_lines(w)
+        ch = 1 + g
+        vis = max(1, (h - 1) // ch)
+        if self.sel < self.top:
+            self.top = self.sel
+        elif self.sel >= self.top + vis:
+            self.top = self.sel - vis + 1
+        self.top = max(0, min(self.top, max(0, len(self.data) - vis)))
+        self.cards = []
+        y = 1
+        for i, s in enumerate(self.data[self.top:], self.top):
+            if y + ch > h:
+                break
+            alt = i % 2 == 1
+            base = curses.color_pair(41 if alt else 40)
+            for r in range(ch):
+                self.put(y + r, 0, " " * w, base)
+            st = s["state"]
+            here = s["name"] == self.cur
+            mark = "▶" if here else ("›" if i == self.sel else " ")
+            self.put(y, 0, mark, self.col(4, alt) | curses.A_BOLD)
+            self.put(y, 1, f"{i + 1}" if i < 9 else " ", self.col(8, alt))
+            self.put(y, 3, ICON[st], self.col(COLOR[st], alt) | curses.A_BOLD)
+            right = f"{'? ' + str(s['qs']) + ' ' if s['qs'] else ''}{human(s['age']):>3} "
+            self.put(y, 5, s["name"][: max(1, w - 6 - len(right))],
+                     self.col(15, alt) | curses.A_BOLD | (curses.A_UNDERLINE if i == self.sel else 0))
+            self.put(y, w - len(right), right, self.col(COLOR[st], alt))
+            text = s["goal"] or (f"{s['cmd']} · {s['path']}" if st in ("shell", "exited") else s["path"])
+            tw = max(10, w - 6)
+            lines = textwrap.wrap(text, tw) or [""]
+            if len(lines) > g:   # last line: fill up with the rest, cut at the edge
+                rest = " ".join(lines[g - 1:])
+                lines = lines[:g - 1] + [rest[: tw - 1] + "…"]
+            for r, ln in enumerate(lines):
+                self.put(y + 1 + r, 5, ln, base | (curses.A_DIM if not s["goal"] else 0))
+            self.cards.append((y, y + ch - 1, s))
+            y += ch
+        if not self.data:
+            self.put(2, 2, "no sessions - tap [all]", curses.A_DIM)
+        # scroll hints
+        if self.top > 0:
+            self.put(1, w - 2, "▲", curses.A_BOLD)
+        if self.top + len(self.cards) < len(self.data):
+            self.put(h - 1, w - 2, "▼", curses.A_BOLD)
+        scr.refresh()
+
+    def scroll(self, d):
+        self.sel = max(0, min(len(self.data) - 1, self.sel + d))
+
+    def go(self, name):
+        if os.environ.get("TMUX"):
+            tmux("switch-client", "-t", "=" + name)
+            return True
+        curses.endwin()
+        os.execvp("tmux", ["tmux", "attach", "-t", "=" + name])
+
+    def tap(self, y, x):
+        for by, x0, x1, act in self.buttons:
+            if y == by and x0 <= x < x1:
+                return act
+        for y0, y1, s in self.cards:
+            if y0 <= y <= y1:
+                return ("go", s["name"])
+        return None
+
+    def run(self):
+        while True:
+            self.draw()
+            k = self.scr.getch()
+            act = None
+            if k == curses.KEY_MOUSE:
+                try:
+                    _, x, y, _, b = curses.getmouse()
+                except curses.error:
+                    continue
+                if b & curses.BUTTON4_PRESSED:
+                    self.scroll(-1)
+                elif b & getattr(curses, "BUTTON5_PRESSED", 0):
+                    self.scroll(1)
+                elif b & curses.BUTTON1_PRESSED:
+                    self.press = (y, x)
+                elif b & curses.BUTTON1_CLICKED:
+                    act = self.tap(y, x)
+                elif b & curses.BUTTON1_RELEASED:
+                    py, px = self.press or (y, x)
+                    self.press = None
+                    if abs(py - y) >= 2:          # drag/swipe: scroll by cards
+                        self.scroll((py - y) // 2)
+                    elif self.tap(py, px) == self.tap(y, x):   # a tap, not a drag
+                        act = self.tap(y, x)
+            elif k in (ord("q"), 27):
+                return
+            elif k in (ord("j"), curses.KEY_DOWN):
+                self.scroll(1)
+            elif k in (ord("k"), curses.KEY_UP):
+                self.scroll(-1)
+            elif k == curses.KEY_NPAGE:
+                self.scroll(5)
+            elif k == curses.KEY_PPAGE:
+                self.scroll(-5)
+            elif k in (10, 13, curses.KEY_ENTER) and self.data:
+                act = ("go", self.data[self.sel]["name"])
+            elif ord("1") <= k <= ord("9") and k - ord("1") < len(self.data):
+                act = ("go", self.data[k - ord("1")]["name"])
+            elif k == ord("a"):
+                act = "all"
+            if act == "quit":
+                return
+            if act == "all":
+                self.show_all = not self.show_all
+                self.top = self.sel = 0
+            elif isinstance(act, tuple) and act[0] == "go":
+                if self.go(act[1]):
+                    return
+
+
+def main():
+    os.environ.setdefault("ESCDELAY", "25")
+    if not tmux("list-sessions"):
+        sys.exit("no tmux sessions")
+    curses.wrapper(lambda scr: App(scr).run())
+
+
+if __name__ == "__main__":
+    main()

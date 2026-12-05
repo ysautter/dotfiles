@@ -156,6 +156,26 @@ function lastUserText(ctx: ExtensionContext): string {
 	return "";
 }
 
+/** Text of the newest assistant message (since the last user message) - shown as context in the picker. */
+function lastAssistantText(ctx: ExtensionContext): string {
+	const branch = ctx.sessionManager.getBranch();
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const e = branch[i] as { type: string; message?: { role: string; content: unknown } };
+		if (e.type !== "message") continue;
+		if (e.message?.role === "user") break;
+		if (e.message?.role !== "assistant") continue;
+		const c = e.message.content;
+		const text =
+			typeof c === "string"
+				? c
+				: Array.isArray(c)
+					? c.filter((p) => p?.type === "text").map((p) => p.text).join("\n")
+					: "";
+		if (text.trim()) return text;
+	}
+	return "";
+}
+
 const SUGGEST_PROMPT = `You help a user on a phone reply to an AI coding assistant with minimal typing.
 Read the assistant's last message. Find every question / decision / confirmation the assistant expects from the user (explicit or implicit), in order. If there is none, create exactly one question "What next?" (header "Next") with the most likely next instructions.
 For each question give 2-5 short anticipated replies (ideally <= 25 chars), most likely first. Do not include "Other". Keep each question <= 80 chars.
@@ -218,7 +238,12 @@ export default function mobileMode(pi: ExtensionAPI) {
 		}
 	}
 
-	async function showPicker(ctx: ExtensionContext, questions: MQuestion[], signal?: AbortSignal): Promise<PickerResult> {
+	async function showPicker(
+		ctx: ExtensionContext,
+		questions: MQuestion[],
+		signal?: AbortSignal,
+		context = lastAssistantText(ctx),
+	): Promise<PickerResult> {
 		pickerOpen = true;
 		try {
 			return await ctx.ui.custom<PickerResult>((tui, theme, _kb, done) => {
@@ -230,6 +255,7 @@ export default function mobileMode(pi: ExtensionAPI) {
 				};
 				const picker = new MobilePicker(tui, theme as never, questions, finish, {
 					autoSendSingle: config.autoSendSingle,
+					context,
 				});
 				signal?.addEventListener("abort", () => finish({ action: "dismiss", answers: [] }), { once: true });
 				return picker;
@@ -297,7 +323,7 @@ export default function mobileMode(pi: ExtensionAPI) {
 			pickerOpen = false;
 		}
 		if (!questions || questions.length === 0) return;
-		const r = await showPicker(ctx, questions);
+		const r = await showPicker(ctx, questions, undefined, assistantText);
 		if (r.action === "send") {
 			pi.sendUserMessage(formatAnswers(questions, r));
 		} else {

@@ -6,6 +6,9 @@
  * - "✎ Type answer…" opens an inline editor for a custom reply.
  * - Nothing is sent until "✓ Send" - all answers go out together.
  * - Esc dismisses (caller turns partial answers into an editable draft).
+ * - Context: a preview of the assistant message the questions belong to; tap it (or press m)
+ *   to read the whole message in a scrollable view (▲/▼ buttons, tap text = page down).
+ * - Button size adapts to the terminal height: tall 3-row buttons when they fit.
  */
 
 import { Editor, type EditorTheme, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
@@ -74,6 +77,10 @@ export class MobilePicker {
 	private answers: MAnswer[];
 	private note = "";
 	private editing: null | { kind: "custom"; q: number } | { kind: "note" } = null;
+	private reading = false; // full-message view
+	private readTop = 0;
+	private readView = 10; // visible lines in the reading view (set by render)
+	private readTotal = 0;
 	private editor: Editor;
 	private rows: Seg[][] = [];
 	private cache?: { width: number; lines: string[] };
@@ -84,7 +91,7 @@ export class MobilePicker {
 		private theme: ThemeLike,
 		private questions: MQuestion[],
 		private done: (r: PickerResult) => void,
-		private opts: { title?: string; autoSendSingle?: boolean } = {},
+		private opts: { title?: string; autoSendSingle?: boolean; context?: string } = {},
 	) {
 		this.answers = questions.map(() => ({ selected: [] }));
 		this.multiPage = questions.length > 1;
@@ -184,6 +191,41 @@ export class MobilePicker {
 		this.advance();
 	}
 
+	private openReading(): void {
+		if (!this.contextLines(40).length) return;
+		this.reading = true;
+		this.readTop = 0;
+		this.refresh();
+	}
+
+	private closeReading(): void {
+		this.reading = false;
+		this.refresh();
+	}
+
+	private scrollRead(d: number): void {
+		const max = Math.max(0, this.readTotal - this.readView);
+		this.readTop = Math.max(0, Math.min(max, this.readTop + d));
+		this.refresh();
+	}
+
+	/** assistant message as plain wrapped lines (light markdown cleanup) */
+	private contextLines(width: number): string[] {
+		const raw = (this.opts.context ?? "")
+			.replace(/^\[\[#\d+\]\]\s*$/gm, "")
+			.replace(/\*\*(.+?)\*\*/g, "$1")
+			.replace(/`([^`]+)`/g, "$1")
+			.replace(/\n{3,}/g, "\n\n")
+			.trim();
+		if (!raw) return [];
+		const out: string[] = [];
+		for (const l of raw.split("\n")) {
+			if (!l.trim()) out.push("");
+			else out.push(...wrapTextWithAnsi(l, Math.max(10, width)));
+		}
+		return out;
+	}
+
 	private startEdit(target: { kind: "custom"; q: number } | { kind: "note" }): void {
 		this.editing = target;
 		this.editor.setText(target.kind === "note" ? this.note : (this.answers[target.q].custom ?? ""));
@@ -242,9 +284,19 @@ export class MobilePicker {
 			this.editor.handleInput(data);
 			return this.refresh();
 		}
+		if (this.reading) {
+			if (matchesKey(data, Key.escape) || matchesKey(data, Key.left) || matchesKey(data, Key.enter) || data === "q" || data === "m")
+				return this.closeReading();
+			if (matchesKey(data, Key.up) || data === "k") return this.scrollRead(-1);
+			if (matchesKey(data, Key.down) || data === "j") return this.scrollRead(1);
+			if (matchesKey(data, Key.pageUp) || data === "b") return this.scrollRead(-(this.readView - 1));
+			if (matchesKey(data, Key.pageDown) || data === " ") return this.scrollRead(this.readView - 1);
+			return;
+		}
 		const items = this.items();
 
 		if (matchesKey(data, Key.escape)) return this.finish("dismiss");
+		if (data === "m") return this.openReading();
 		if (matchesKey(data, Key.up)) {
 			this.cursor = (this.cursor - 1 + items.length) % items.length;
 			return this.refresh();
@@ -269,6 +321,11 @@ export class MobilePicker {
 	}
 
 	handleMouse(event: { type: string; button?: string; x: number; y: number }): { handled: boolean } | undefined {
+		if (this.reading && /wheel|scroll/i.test(event.type)) {
+			const dir = `${event.button ?? ""} ${(event as { direction?: string }).direction ?? ""}`;
+			this.scrollRead(/up/i.test(dir) ? -3 : 3);
+			return { handled: true };
+		}
 		const segs = this.rows[event.y];
 		if (!segs || segs.length === 0) return undefined;
 		if (event.type === "press") return { handled: true };
@@ -297,11 +354,26 @@ export class MobilePicker {
 			for (const l of wrapTextWithAnsi(text, Math.max(1, w - indent))) push(pad + t.fg(color, l), segs);
 		};
 		const fullRow = (run: () => void): Seg[] => [{ x0: 0, x1: w, run }];
+		// rows the picker may use: leave a few for the transcript above
+		const avail = Math.max(12, (process.stdout.rows ?? 24) - 6);
+		/** a full-width tappable button; size 3 = pad/text/pad + gap, 2 = text + gap, 1 = one row */
+		const button = (text: string, color: string, cur: boolean, run: () => void, size: number) => {
+			const bg = cur ? "selectedBg" : "userMessageBg";
+			const row = (s: string) =>
+				size === 1 && !cur ? push(t.fg(color, s), fullRow(run)) : push(t.bg(bg, t.fg(color, padTo(s, w))), fullRow(run));
+			if (size === 3) row("");
+			wrapTextWithAnsi(text, w - 2).forEach((l, j) => row(j === 0 ? ` ${l}` : `   ${l}`));
+			if (size === 3) row("");
+			if (size >= 2) push("");
+		};
+		const buttonRows = (text: string, size: number) =>
+			wrapTextWithAnsi(text, w - 2).length + (size === 3 ? 3 : size === 2 ? 1 : 0);
 
 		// ── header
 		const total = this.questions.length;
 		let title: string;
-		if (this.onReview()) title = "Review";
+		if (this.reading) title = "Message";
+		else if (this.onReview()) title = "Review";
 		else {
 			const q = this.questions[this.page];
 			title = this.multiPage ? `${this.page + 1}/${total}${q.header ? ` ${q.header}` : ""}` : (q.header ?? this.opts.title ?? "Reply");
@@ -320,7 +392,27 @@ export class MobilePicker {
 		push(`${headLeft}${t.fg("accent", "━".repeat(Math.max(1, w - used)))}${dots ? ` ${dots} ` : ""}`);
 
 		// ── body
-		if (this.editing) {
+		if (this.reading && !this.editing) {
+			const all = this.contextLines(w - 1);
+			const navH = avail >= 20 ? 3 : 1;
+			this.readView = Math.max(3, avail - 2 - navH);
+			this.readTotal = all.length;
+			this.readTop = Math.max(0, Math.min(this.readTop, all.length - this.readView));
+			const pageDown = () => this.scrollRead(this.readView - 1);
+			for (let i = 0; i < this.readView; i++) push(` ${all[this.readTop + i] ?? ""}`, fullRow(pageDown));
+			const end = Math.min(all.length, this.readTop + this.readView);
+			const more = end < all.length ? " · tap text = next page" : " · end";
+			push(t.fg("dim", `lines ${this.readTop + 1}-${end} of ${all.length}${more}`));
+			this.renderButtons(
+				push,
+				[
+					{ text: " ▲ Up ", color: "accent", run: () => this.scrollRead(-(this.readView - 1)) },
+					{ text: " ▼ Down ", color: "accent", run: pageDown },
+					{ text: " ‹ Questions ", color: "success", run: () => this.closeReading(), hot: true },
+				],
+				navH,
+			);
+		} else if (this.editing) {
 			const label =
 				this.editing.kind === "note" ? "Note (sent with all answers):" : this.questions[this.editing.q].question;
 			pushWrapped(label, "text");
@@ -352,30 +444,45 @@ export class MobilePicker {
 			const noteText = `${noteSel ? "› " : "  "}✎ ${this.note ? `Note: ${this.note}` : "Add note…"}`;
 			for (const l of wrapTextWithAnsi(noteText, w))
 				push(noteSel ? t.bg("selectedBg", t.fg("muted", padTo(l, w))) : t.fg("muted", l), fullRow(() => this.startEdit({ kind: "note" })));
-			this.renderNav(push, w);
+			this.renderNav(push, w, avail >= 20 ? 3 : 1);
 		} else {
 			const q = this.questions[this.page];
 			const a = this.answers[this.page];
-			pushWrapped(t.bold(q.question), "text");
-			q.options.forEach((opt, i) => {
+			const labels = q.options.map((opt, i) => {
 				const isSel = a.selected.includes(i);
-				const mark = q.multi ? (isSel ? "■" : "□") : isSel ? "●" : "○";
-				const cur = this.cursor === i;
-				const text = `${mark} ${i + 1} ${opt}`;
-				const color = isSel ? "success" : "text";
-				wrapTextWithAnsi(text, w - 1).forEach((l, j) => {
-					const body = ` ${j === 0 ? l : `    ${l}`}`;
-					push(cur ? t.bg("selectedBg", t.fg(color, padTo(body, w))) : t.fg(color, body), fullRow(() => this.pickOption(i)));
-				});
+				return `${q.multi ? (isSel ? "■" : "□") : isSel ? "●" : "○"} ${i + 1} ${opt}`;
+			});
+			const ctext = a.custom ? `✎ “${a.custom}”` : "✎ Type answer…";
+			const ctx = this.contextLines(w - 1);
+			const qLines = wrapTextWithAnsi(q.question, w).length;
+			// largest button size + context preview that fit the screen
+			const need = (size: number, preview: number) =>
+				1 + (ctx.length ? preview + 1 : 0) + qLines +
+				[...labels, ctext].reduce((n, l) => n + buttonRows(l, size), 0) + (size === 3 ? 4 : 2);
+			let size = 1;
+			let preview = 0;
+			for (const [s, p] of [[3, 3], [3, 2], [3, 0], [2, 2], [2, 0], [1, 2], [1, 0]]) {
+				if (need(s, p) <= avail) {
+					size = s;
+					preview = p;
+					break;
+				}
+			}
+			if (ctx.length) {
+				// last lines of the message (that's usually where the questions are explained)
+				const open = () => this.openReading();
+				const tail = preview ? ctx.filter((l) => l.trim()).slice(-preview) : [];
+				for (const l of tail) push(t.fg("muted", ` ${l}`), fullRow(open));
+				push(t.fg("accent", t.bold(` 📄 Read message (${ctx.length} lines) ›`)), fullRow(open));
+			}
+			pushWrapped(t.bold(q.question), "text");
+			labels.forEach((text, i) => {
+				const color = a.selected.includes(i) ? "success" : "text";
+				button(text, color, this.cursor === i, () => this.pickOption(i), size);
 			});
 			const ci = q.options.length;
-			const cur = this.cursor === ci;
-			const ctext = a.custom ? `✎ “${a.custom}”` : "✎ Type answer…";
-			wrapTextWithAnsi(` ${ctext}`, w).forEach((l) => {
-				const color = a.custom ? "success" : "muted";
-				push(cur ? t.bg("selectedBg", t.fg(color, padTo(l, w))) : t.fg(color, l), fullRow(() => this.startEdit({ kind: "custom", q: this.page })));
-			});
-			this.renderNav(push, w);
+			button(ctext, a.custom ? "success" : "muted", this.cursor === ci, () => this.startEdit({ kind: "custom", q: this.page }), size);
+			this.renderNav(push, w, size === 3 ? 3 : 1);
 		}
 
 		this.rows = rows;
@@ -384,7 +491,7 @@ export class MobilePicker {
 	}
 
 	/** Bottom row: ‹ Back | Next › / Review › | ✓ Send (each separately tappable). */
-	private renderNav(push: (line: string, segs?: Seg[]) => void, w: number): void {
+	private renderNav(push: (line: string, segs?: Seg[]) => void, w: number, height = 1): void {
 		const t = this.theme;
 		const items = this.items();
 		const curItem = items[this.cursor];
@@ -413,22 +520,39 @@ export class MobilePicker {
 			});
 		}
 		if (parts.length === 0) {
-			push(this.theme.fg("dim", "1-9 pick · esc = type freely"));
+			push(this.theme.fg("dim", "1-9 pick · m message · esc = type"));
 			return;
 		}
-		let line = "";
-		let x = 0;
+		this.renderButtons(push, parts, height);
+		const hint = this.onReview() ? "⏎/s send · 1-9 edit · esc draft" : "1-9 pick · 0 type · m msg · esc";
+		if (visibleWidth(hint) <= w) push(t.fg("dim", hint));
+	}
+
+	/** a row of side-by-side buttons; height 3 = padded (bigger tap targets) */
+	private renderButtons(
+		push: (line: string, segs?: Seg[]) => void,
+		parts: { text: string; color: string; run: () => void; hot?: boolean }[],
+		height: number,
+	): void {
+		const t = this.theme;
 		const segs: Seg[] = [];
+		let x = 0;
 		for (const p of parts) {
-			const styled = p.hot ? t.bg("selectedBg", t.fg(p.color, t.bold(p.text))) : t.fg(p.color, p.text);
 			const wdt = visibleWidth(p.text);
 			segs.push({ x0: x, x1: x + wdt, run: p.run });
-			line += `${styled} `;
 			x += wdt + 1;
 		}
-		push(line, segs);
-		const hint = this.onReview() ? "⏎/s send · 1-9 edit · esc draft" : "1-9 pick · 0 type · ←→ · esc draft";
-		if (visibleWidth(hint) <= w) push(t.fg("dim", hint));
+		const line = (blank: boolean) =>
+			parts
+				.map((p) => {
+					const s = blank ? " ".repeat(visibleWidth(p.text)) : p.text;
+					const bg = p.hot ? "selectedBg" : "userMessageBg";
+					return height === 1 && !p.hot ? t.fg(p.color, s) : t.bg(bg, t.fg(p.color, blank ? s : t.bold(s)));
+				})
+				.join(" ");
+		if (height === 3) push(line(true), segs);
+		push(line(false), segs);
+		if (height === 3) push(line(true), segs);
 	}
 }
 
