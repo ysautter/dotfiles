@@ -11,6 +11,10 @@
  *
  * Runs subagents in RPC mode: events stream over stdout, and stdin stays open so the user
  * can take control from the `/subagents` live viewer (steer, follow-up, abort, hold).
+ *
+ * Background mode ({ background: true }): the tool returns immediately with a job id, so the main
+ * session stays free for the user. When the job finishes, its result is injected as a
+ * "subagent-result" message (follow-up, triggers a turn). `/subagents cancel` aborts a job.
  */
 
 import { spawn } from "node:child_process";
@@ -30,6 +34,7 @@ import {
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import {
+	Box,
 	Container,
 	Input,
 	Key,
@@ -205,6 +210,8 @@ interface SubagentDetails {
 	agentScope: AgentScope;
 	projectAgentsDir: string | null;
 	results: SingleResult[];
+	/** Set when the dispatch was started in the background */
+	backgroundJobId?: number;
 }
 
 function getFinalOutput(messages: Message[]): string {
@@ -341,6 +348,8 @@ interface DispatchDefaults {
 	parentSessionFile?: string;
 	/** Parent UI, used to answer extension dialogs (confirm/select/...) raised inside the subagent */
 	ui?: any;
+	/** Background job this dispatch belongs to (labels live runs) */
+	bgJobId?: number;
 }
 
 // Survives extension runtime replacement on session switch (module may be re-imported).
@@ -370,6 +379,8 @@ interface LiveRun {
 	listeners: Set<() => void>;
 	/** Handle for steering the subagent process (RPC mode) */
 	control?: RunControl;
+	/** Background job id, if started with background: true */
+	jobId?: number;
 }
 
 interface RunControl {
@@ -410,6 +421,120 @@ function registerLiveRun(result: SingleResult): LiveRun {
 		liveState.runs.splice(idx, 1);
 	}
 	return run;
+}
+
+// ---------------------------------------------------------------------------
+// Background jobs: subagent dispatches that do not block the parent session
+// ---------------------------------------------------------------------------
+
+const BG_MESSAGE_TYPE = "subagent-result";
+const MAX_BG_JOBS = 30;
+
+type DispatchResult = { content: { type: "text"; text: string }[]; details: SubagentDetails; isError?: boolean };
+
+interface BgJob {
+	id: number;
+	mode: SubagentDetails["mode"];
+	label: string;
+	/** Session that started the job; the result is delivered there */
+	sessionFile?: string;
+	startedAt: number;
+	endedAt?: number;
+	status: "running" | "done" | "failed" | "cancelled";
+	controller: AbortController;
+	details?: SubagentDetails;
+	resultText?: string;
+	delivered: boolean;
+}
+
+// Survives extension reloads / session switches; `deliver` and `ui` are rebound by the current runtime.
+const bgState: {
+	jobs: BgJob[];
+	nextId: number;
+	currentSession?: string;
+	ui?: any;
+	deliver?: (job: BgJob) => boolean;
+} = ((globalThis as any).__piSubagentBg ??= { jobs: [], nextId: 1 });
+
+function runningBgJobs(): BgJob[] {
+	return bgState.jobs.filter((j) => j.status === "running");
+}
+
+function updateBgStatus() {
+	const n = runningBgJobs().length;
+	try {
+		bgState.ui?.setStatus?.("subagent-bg", n ? `\u23f3 ${n} background subagent job${n > 1 ? "s" : ""}` : undefined);
+	} catch {
+		/* stale ui */
+	}
+}
+
+function deliverBgJob(job: BgJob) {
+	if (job.delivered) return;
+	if (bgState.deliver?.(job)) return;
+	try {
+		bgState.ui?.notify?.(
+			`Background subagent job #${job.id} ${job.status} \u2014 result is delivered when you return to its session`,
+			"info",
+		);
+	} catch {
+		/* stale ui */
+	}
+}
+
+function describeDispatch(params: any): string {
+	const short = (s: string, n: number) => {
+		const t = s.replace(/\s+/g, " ").trim();
+		return t.length > n ? `${t.slice(0, n)}\u2026` : t;
+	};
+	if (params.chain?.length) return `chain ${params.chain.map((s: any) => s.agent).join(" \u2192 ")}`;
+	if (params.tasks?.length) return `parallel ${params.tasks.map((t: any) => t.agent).join(", ")}`;
+	return `${params.agent}: ${short(params.task ?? "", 60)}`;
+}
+
+function startBackgroundJob(
+	id: number,
+	mode: SubagentDetails["mode"],
+	label: string,
+	sessionFile: string | undefined,
+	dispatch: (signal: AbortSignal, onUpdate: OnUpdateCallback) => Promise<DispatchResult>,
+): BgJob {
+	const job: BgJob = {
+		id,
+		mode,
+		label,
+		sessionFile,
+		startedAt: Date.now(),
+		status: "running",
+		controller: new AbortController(),
+		delivered: false,
+	};
+	bgState.jobs.push(job);
+	while (bgState.jobs.length > MAX_BG_JOBS) {
+		const idx = bgState.jobs.findIndex((j) => j.status !== "running" && j.delivered);
+		if (idx === -1) break;
+		bgState.jobs.splice(idx, 1);
+	}
+	updateBgStatus();
+
+	void (async () => {
+		try {
+			const res = await dispatch(job.controller.signal, (partial) => {
+				if (partial.details) job.details = partial.details;
+			});
+			job.details = res.details;
+			job.resultText = res.content.map((c) => c.text).join("\n");
+			job.status = job.controller.signal.aborted ? "cancelled" : res.isError ? "failed" : "done";
+		} catch (err) {
+			job.status = job.controller.signal.aborted ? "cancelled" : "failed";
+			job.resultText =
+				job.status === "cancelled" ? "Cancelled by the user." : `Error: ${(err as Error)?.message ?? String(err)}`;
+		}
+		job.endedAt = Date.now();
+		updateBgStatus();
+		deliverBgJob(job);
+	})();
+	return job;
 }
 
 function notifyLive(run: LiveRun) {
@@ -742,7 +867,8 @@ async function showLiveViewer(ctx: any): Promise<void> {
 			const task = r.task.replace(/\s+/g, " ").trim();
 			const preview = task.length > 70 ? `${task.slice(0, 70)}\u2026` : task;
 			const step = r.step ? ` (step ${r.step})` : "";
-			return `${i + 1}. ${icon} ${r.agent}${step} \u00b7 ${model} \u00b7 ${preview}`;
+			const bg = lr.jobId ? ` [bg #${lr.jobId}]` : "";
+			return `${i + 1}. ${icon} ${r.agent}${step}${bg} \u00b7 ${model} \u00b7 ${preview}`;
 		});
 		const choice = await ctx.ui.select("Subagents \u2014 live view & control", options);
 		if (choice === undefined) return;
@@ -847,6 +973,7 @@ async function runSingleAgent(
 	};
 
 	const live = registerLiveRun(currentResult);
+	live.jobId = dispatchDefaults.bgJobId;
 
 	const emitUpdate = () => {
 		notifyLive(live);
@@ -1168,6 +1295,12 @@ const SubagentParams = Type.Object({
 		Type.Boolean({ description: "Prompt before running project-local agents. Default: true.", default: true }),
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
+	background: Type.Optional(
+		Type.Boolean({
+			description:
+				"Run in the background: return immediately with a job id and keep the session free for the user. The result arrives later as a 'subagent-result' message that starts a new turn. Use for long-running work. Default: false.",
+		}),
+	),
 });
 
 export default function (pi: ExtensionAPI) {
@@ -1179,6 +1312,8 @@ export default function (pi: ExtensionAPI) {
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
 			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
+			"Set background: true for long-running work: the call returns at once, the user can keep talking to you,",
+			"and the result is delivered later as a 'subagent-result' message (never poll or sleep waiting for it).",
 		].join(" "),
 		parameters: SubagentParams,
 
@@ -1251,6 +1386,11 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 
+			const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
+			const dispatch = async (
+				signal: AbortSignal | undefined,
+				onUpdate: OnUpdateCallback | undefined,
+			): Promise<DispatchResult> => {
 			if (params.chain && params.chain.length > 0) {
 				const results: SingleResult[] = [];
 				let previousOutput = "";
@@ -1436,6 +1576,33 @@ export default function (pi: ExtensionAPI) {
 				content: [{ type: "text", text: `Invalid parameters. Available agents: ${available}` }],
 				details: makeDetails("single")([]),
 			};
+			};
+
+			if (params.background) {
+				const jobId = bgState.nextId++;
+				dispatchDefaults.bgJobId = jobId;
+				const job = startBackgroundJob(
+					jobId,
+					mode,
+					describeDispatch(params),
+					dispatchDefaults.parentSessionFile,
+					dispatch,
+				);
+				return {
+					content: [
+						{
+							type: "text",
+							text:
+								`Started background subagent job #${job.id} (${job.label}). It runs independently; ` +
+								`its result will arrive later as a "${BG_MESSAGE_TYPE}" message and start a new turn. ` +
+								"Do not poll, sleep or wait for it: continue with other work or end your turn. " +
+								"The user can watch it with /subagents and cancel it with /subagents cancel.",
+						},
+					],
+					details: { ...makeDetails(mode)([]), backgroundJobId: job.id },
+				};
+			}
+			return dispatch(signal, onUpdate);
 		},
 
 		renderCall(args, theme, _context) {
@@ -1484,6 +1651,16 @@ export default function (pi: ExtensionAPI) {
 
 		renderResult(result, { expanded }, theme, _context) {
 			const details = result.details as SubagentDetails | undefined;
+			if (details?.backgroundJobId) {
+				const job = bgState.jobs.find((j) => j.id === details.backgroundJobId);
+				const state = job ? (job.status === "running" ? theme.fg("warning", "running") : job.status) : "started";
+				return new Text(
+					theme.fg("accent", `\u21e2 background job #${details.backgroundJobId}`) +
+						theme.fg("muted", ` (${state}) \u00b7 result arrives as a message \u00b7 /subagents to watch`),
+					0,
+					0,
+				);
+			}
 			if (!details || details.results.length === 0) {
 				const text = result.content[0];
 				return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
@@ -1750,7 +1927,71 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// Background job results: delivered into the session that started the job (rebound on every runtime load)
+	bgState.deliver = (job) => {
+		if (job.sessionFile && bgState.currentSession && job.sessionFile !== bgState.currentSession) return false;
+		const elapsed = formatDuration((job.endedAt ?? Date.now()) - job.startedAt);
+		const header = `[Background subagent job #${job.id} (${job.label}) ${job.status} after ${elapsed}]`;
+		pi.sendMessage(
+			{
+				customType: BG_MESSAGE_TYPE,
+				content: `${header}\n\n${job.resultText || "(no output)"}`,
+				display: true,
+				details: { jobId: job.id, label: job.label, status: job.status, elapsed },
+			},
+			// A cancelled job was stopped by the user: record it, but don't start a turn for it.
+			job.status === "cancelled" ? { deliverAs: "nextTurn" } : { triggerTurn: true, deliverAs: "followUp" },
+		);
+		job.delivered = true;
+		return true;
+	};
+
+	pi.registerMessageRenderer(BG_MESSAGE_TYPE, (message: any, { expanded, outputPad }: any, theme: Theme) => {
+		const d = (message.details ?? {}) as { jobId?: number; label?: string; status?: string; elapsed?: string };
+		const raw =
+			typeof message.content === "string"
+				? message.content
+				: (message.content ?? []).map((c: any) => (c?.type === "text" ? c.text : "")).join("\n");
+		const body = raw.replace(/^\[Background subagent job[^\n]*\]\n*/, "");
+		const icon =
+			d.status === "done"
+				? theme.fg("success", "\u2713")
+				: d.status === "cancelled"
+					? theme.fg("muted", "\u2298")
+					: theme.fg("error", "\u2717");
+		const box = new Box(outputPad, 1, (t: string) => theme.bg("customMessageBg", t));
+		box.addChild(
+			new Text(
+				`${icon} ${theme.fg("toolTitle", theme.bold(`background subagent #${d.jobId ?? "?"}`))} ${theme.fg("accent", d.label ?? "")}${theme.fg("muted", ` \u00b7 ${d.status ?? ""} \u00b7 ${d.elapsed ?? ""}`)}`,
+				0,
+				0,
+			),
+		);
+		const lines = body.trim().split("\n");
+		if (expanded || lines.length <= RESULT_PREVIEW_LINES) {
+			box.addChild(new Spacer(1));
+			box.addChild(new Markdown(body.trim(), 0, 0, getMarkdownTheme()));
+		} else {
+			box.addChild(new Text(theme.fg("toolOutput", lines.slice(0, RESULT_PREVIEW_LINES).join("\n")), 0, 0));
+			box.addChild(
+				new Text(theme.fg("muted", `\u2026 ${lines.length - RESULT_PREVIEW_LINES} more lines (Ctrl+O to expand)`), 0, 0),
+			);
+		}
+		return box;
+	});
+
+	pi.on("session_shutdown", async (event: any) => {
+		// Leaving pi kills background jobs; session switches/reloads keep them running.
+		if (event?.reason !== "quit") return;
+		for (const job of runningBgJobs()) job.controller.abort();
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
+		bgState.currentSession = ctx.sessionManager.getSessionFile() ?? undefined;
+		bgState.ui = ctx.hasUI ? ctx.ui : undefined;
+		updateBgStatus();
+		for (const job of bgState.jobs) if (job.status !== "running" && !job.delivered) deliverBgJob(job);
+
 		const pending = pendingSwitch.value;
 		if (!pending || pending.file !== ctx.sessionManager.getSessionFile()) return;
 		pendingSwitch.value = undefined;
@@ -1764,9 +2005,36 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("subagents", {
 		description:
-			"Watch & control running subagents (while busy: steer, follow-up, abort, hold), or switch into a subagent's session (when idle; `/subagents back` returns)",
+			"Watch & control running subagents (while busy: steer, follow-up, abort, hold), or switch into a subagent's session (when idle; `/subagents back` returns). `/subagents cancel [id|all]` stops background jobs.",
 		handler: async (args, ctx) => {
-			if (!ctx.isIdle() || args?.trim() === "live") {
+			const [sub, subArg] = (args ?? "").trim().split(/\s+/);
+			if (sub === "cancel") {
+				const running = runningBgJobs();
+				if (running.length === 0) {
+					ctx.ui.notify("No background subagent jobs running.", "info");
+					return;
+				}
+				let job = subArg ? running.find((j) => String(j.id) === subArg.replace(/^#/, "")) : undefined;
+				if (!job && subArg === "all") {
+					for (const j of running) j.controller.abort();
+					ctx.ui.notify(`Cancelled ${running.length} background job(s).`, "info");
+					return;
+				}
+				if (!job) {
+					const options = running.map(
+						(j) => `#${j.id} \u00b7 ${j.label} \u00b7 ${formatDuration(Date.now() - j.startedAt)}`,
+					);
+					const choice = await ctx.ui.select("Cancel background subagent job", options);
+					if (choice === undefined) return;
+					job = running[options.indexOf(choice)];
+				}
+				if (!job) return;
+				job.controller.abort();
+				ctx.ui.notify(`Cancelling background job #${job.id}\u2026`, "info");
+				return;
+			}
+
+			if (!ctx.isIdle() || sub === "live") {
 				await showLiveViewer(ctx);
 				return;
 			}
@@ -1807,6 +2075,17 @@ export default function (pi: ExtensionAPI) {
 
 			const options: string[] = [];
 			const targets: string[] = [];
+			const LIVE = "\u0000live";
+			const CANCEL = "\u0000cancel";
+			const liveRunning = liveState.runs.filter((r) => !r.done).length;
+			if (liveRunning) {
+				options.push(`\u23f3 Live view & control: ${liveRunning} running subagent${liveRunning > 1 ? "s" : ""}`);
+				targets.push(LIVE);
+			}
+			if (runningBgJobs().length) {
+				options.push("\u2298 Cancel a background job");
+				targets.push(CANCEL);
+			}
 			if (parent) {
 				options.push("\u21a9  Back to parent session");
 				targets.push(parent);
@@ -1829,7 +2108,14 @@ export default function (pi: ExtensionAPI) {
 			const choice = await ctx.ui.select("Subagent sessions", options);
 			if (choice === undefined) return;
 			const idx = options.indexOf(choice);
-			if (idx >= 0) await switchTo(targets[idx]);
+			if (idx < 0) return;
+			if (targets[idx] === LIVE) await showLiveViewer(ctx);
+			else if (targets[idx] === CANCEL) {
+				const running = runningBgJobs();
+				const opts = running.map((j) => `#${j.id} \u00b7 ${j.label} \u00b7 ${formatDuration(Date.now() - j.startedAt)}`);
+				const c = await ctx.ui.select("Cancel background subagent job", opts);
+				if (c !== undefined) running[opts.indexOf(c)]?.controller.abort();
+			} else await switchTo(targets[idx]);
 		},
 	});
 }
