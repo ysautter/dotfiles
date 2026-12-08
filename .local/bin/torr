@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# torr – manage the Transmission daemon on YST (runs behind Proton VPN via gluetun,
+# compose project ~/Projects/torrent-vpn on YST). Works on yst and yss3l.
+# Auth: ~/.config/torr/auth  ("user:pass", chmod 600, not in dotfiles)
+set -euo pipefail
+
+host=$(cut -d. -f1 /etc/hostname | tr '[:upper:]' '[:lower:]')
+if [[ $host == yst ]]; then url=localhost:9091
+elif [[ -n ${TORR_HOST:-} ]]; then url=$TORR_HOST:9091
+elif getent hosts yst.vpn.sautter.dev >/dev/null; then url=yst.vpn.sautter.dev:9091   # Tailscale
+else url=192.168.178.76:9091; fi                                                  # LAN
+command -v transmission-remote >/dev/null || { echo "install transmission-cli" >&2; exit 1; }
+TR_AUTH=$(<"$HOME/.config/torr/auth"); export TR_AUTH
+tr() { transmission-remote "$url" --authenv "$@"; }
+
+cmd=${1:-ls}; shift || true
+case $cmd in
+  ls|list)   tr -l ;;
+  add|a)     for t in "$@"; do tr -a "$t"; done ;;
+  info|i)    tr -t "${1:?id}" -i ;;
+  files|f)   tr -t "${1:?id}" -f ;;
+  stop)      tr -t "${1:-all}" -S ;;
+  start)     tr -t "${1:-all}" -s ;;
+  rm)        tr -t "${1:?id}" -r ;;                      # keep data
+  purge)     tr -t "${1:?id}" --remove-and-delete ;;     # delete data too
+  stats)     tr -st ;;
+  ip)        if [[ $host == yst ]]; then docker exec gluetun wget -qO- https://ipinfo.io/ip;
+             else ssh yannick@192.168.178.76 docker exec gluetun wget -qO- https://ipinfo.io/ip; fi; echo ;;
+  web)       xdg-open "http://$url/transmission/web/" ;;
+  -h|help)   sed -n '2,5p' "$0"; echo "usage: torr [ls|add <magnet/url/file>…|info|files|stop|start|rm|purge <id>|stats|ip|web|<raw transmission-remote args>]" ;;
+  *)         tr "$cmd" "$@" ;;
+esac
