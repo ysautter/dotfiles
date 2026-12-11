@@ -200,7 +200,10 @@ source <(fzf --zsh)
 
 zstyle :prompt:pure:prompt:success color green
 
-zstyle ':completion:*' menu select
+zstyle ':completion:*' menu no                      # fzf-tab replaces the select menu
+zstyle ':completion:*:descriptions' format '[%d]'   # group headers in fzf-tab
+zstyle ':fzf-tab:*' switch-group '<' '>'            # switch completion groups
+zstyle ':fzf-tab:complete:cd:*' fzf-preview 'ls -1 --color=always $realpath'
 
 zstyle ':completion:*' special-dirs true
 
@@ -223,8 +226,11 @@ eval "$(zoxide init zsh)"
 
 zinit ice silent wait!1 atload"ZINIT[COMPINIT_OPTS]=-C; zpcompinit"
 
+# fzf-tab: fuzzy-searchable TAB completion (args + descriptions).
+# Must load after compinit and before fast-syntax-highlighting / autosuggestions.
 zinit wait lucid for \
   atinit"zicompinit; zicdreplay"  \
+      Aloxaf/fzf-tab \
       zdharma/fast-syntax-highlighting \
       OMZP::colored-man-pages \
 
