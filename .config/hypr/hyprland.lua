@@ -210,6 +210,12 @@ if host == "rpi3" then
     })
 end
 
+-- Raspberry Pi 5 (rpi5): VC4 has a cursor plane - with the software cursor
+-- (global setting above) every mouse move re-renders blur/shadows -> stutter.
+if host == "rpi5" then
+    hl.config({ cursor = { no_hardware_cursors = false } })
+end
+
 ----------------------
 ---- WINDOW RULES ----
 ----------------------
