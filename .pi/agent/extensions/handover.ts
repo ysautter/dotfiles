@@ -11,6 +11,9 @@
  * Tools cannot replace a session (only commands can), hence tool -> agent_settled -> command.
  */
 
+import { appendFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -29,7 +32,35 @@ interface Carry {
 }
 
 // Extensions are re-instantiated for the new session; globalThis survives.
-const shared: { carry?: Carry } = ((globalThis as any).__piHandover ??= {});
+const shared: { carry?: Carry; disarm?: () => void } = ((globalThis as any).__piHandover ??= {});
+
+const LOG = join(homedir(), ".pi/agent/handover.log");
+
+function log(line: string) {
+	try {
+		appendFileSync(LOG, `${new Date().toISOString()} [${process.pid}] ${line}\n`);
+	} catch {
+		/* diagnostics only */
+	}
+}
+
+/**
+ * pi once exited right after the switch without a crash record (2026-12-23, cause unknown). Until the first
+ * run of the new session has settled, log how pi exits and print how to continue. A "switch" line in the log
+ * with neither "settled" nor "exit" after it means the process was killed hard.
+ */
+function armExitGuard(file?: string) {
+	shared.disarm?.();
+	const onExit = (code: number) => {
+		log(`exit code=${code} before the first run settled\n${new Error("exit called from").stack}`);
+		if (file) process.stderr.write(`\nHandover interrupted. Continue with:\n  pi --session '${file}' 'Continue with the handover brief'\n`);
+	};
+	process.on("exit", onExit);
+	shared.disarm = () => {
+		process.off("exit", onExit);
+		shared.disarm = undefined;
+	};
+}
 
 /** Latest state of the threads extension on the active branch. */
 function threadsState(ctx: ExtensionContext): any | undefined {
@@ -127,6 +158,14 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_settled", () => {
+		// Quitting aborts the run, which settles it just before the exit: wait a moment before trusting it.
+		const disarm = shared.disarm;
+		if (disarm)
+			setTimeout(() => {
+				if (shared.disarm !== disarm) return;
+				disarm();
+				log("settled");
+			}, 5000).unref();
 		if (pending) pi.sendUserMessage(`/${SWITCH_COMMAND}`, { expandPromptTemplates: true });
 	});
 
@@ -155,12 +194,14 @@ export default function (pi: ExtensionAPI) {
 				model: ctx.model?.id,
 				thinking: pi.getThinkingLevel(),
 			};
+			log(`switch from ${oldFile}`);
 			const result = await ctx.newSession({
 				parentSession: oldFile,
 				setup: async (sm) => {
 					// runs before session_start of the new session
 					carry.file = sm.getSessionFile();
 					shared.carry = carry;
+					armExitGuard(carry.file);
 					if (threads) sm.appendCustomEntry(THREADS_ENTRY, threads);
 				},
 				withSession: async (next) => {
