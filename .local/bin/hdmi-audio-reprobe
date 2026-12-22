@@ -1,0 +1,24 @@
+#!/bin/bash
+# Raspberry Pi (rpi5): PipeWire only probes the vc4-hdmi audio cards at startup,
+# and vc4 refuses to open the PCM of an HDMI port without a display. After the
+# cable moves to the other port (or the display is plugged in after boot) there
+# is no HDMI sink until PipeWire restarts. This watches DRM hotplug events and
+# restarts PipeWire/WirePlumber when the set of connected HDMI ports changes.
+# Started by hdmi-audio-reprobe.service (user unit, enabled on rpi5 only).
+
+connected() {
+    for c in /sys/class/drm/card*-HDMI-A-*; do
+        [ "$(cat "$c/status" 2>/dev/null)" = connected ] && echo "${c##*/}"
+    done | sort | tr '\n' ' '
+}
+
+last=$(connected)
+udevadm monitor --udev --subsystem-match=drm | while read -r line; do
+    case $line in *change*) ;; *) continue ;; esac
+    sleep 2                     # let the connector/ELD settle (DP mode toggles bounce)
+    now=$(connected)
+    [ "$now" = "$last" ] && continue
+    echo "HDMI ports changed: '$last' -> '$now', restarting PipeWire"
+    last=$now
+    systemctl --user restart pipewire pipewire-pulse wireplumber
+done

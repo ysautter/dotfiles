@@ -1,0 +1,13 @@
+[Unit]
+Description=Restart PipeWire when HDMI ports are (un)plugged (Raspberry Pi vc4-hdmi audio)
+# only meaningful on the Pi 5; enable there with: systemctl --user enable --now hdmi-audio-reprobe
+ConditionHost=rpi5
+After=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/hdmi-audio-reprobe
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
