@@ -13,6 +13,7 @@
   "news": {
     "refreshMinutes": 30,
     "perFeed": 8,
+    "hackernews": { "days": [1, 3, 7], "limit": 30 },
     "feeds": [
       { "name": "tagesschau", "url": "https://www.tagesschau.de/infoservices/alle-meldungen-100~rss2.xml" },
       { "name": "heise", "url": "https://www.heise.de/rss/heise-top-atom.xml" },

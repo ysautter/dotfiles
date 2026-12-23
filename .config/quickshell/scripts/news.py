@@ -2,12 +2,18 @@
 """Fetch the RSS/Atom feeds from config "news.feeds" and print JSON:
 [{name, url, error, items: [{title, link, time (epoch s), summary}]}]
 Standard library only. Feeds are fetched in parallel.
+
+`news.py hn` prints the Hacker News stories with the most points instead, one
+list per time range in config "news.hackernews.days" (Algolia HN search API):
+{"<days>": {error, items: [{title, link, domain, time, points, comments, discussion}]}}
 """
 import email.utils
 import html
 import json
 import re
 import sys
+import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -91,7 +97,48 @@ def fetch(feed, per_feed):
     return out
 
 
+def hn_top(days, limit):
+    out = {"error": "", "items": []}
+    query = urllib.parse.urlencode({
+        "tags": "story",
+        "hitsPerPage": limit,
+        "numericFilters": f"created_at_i>{int(time.time() - days * 86400)}",
+    })
+    try:
+        req = urllib.request.Request("https://hn.algolia.com/api/v1/search?" + query,
+                                     headers={"User-Agent": qsconf.UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            hits = json.load(r)["hits"]
+        for h in hits:
+            discussion = f"https://news.ycombinator.com/item?id={h['objectID']}"
+            link = h.get("url") or discussion
+            out["items"].append({
+                "title": clean(h.get("title"), 300),
+                "link": link,
+                "domain": (urllib.parse.urlsplit(link).hostname or "").removeprefix("www."),
+                "time": h["created_at_i"],
+                "points": h.get("points") or 0,
+                "comments": h.get("num_comments") or 0,
+                "discussion": discussion,
+            })
+        out["items"].sort(key=lambda i: i["points"], reverse=True)
+    except Exception as e:  # noqa: BLE001 - report any failure per range
+        out["error"] = str(e)[:200]
+    return out
+
+
+def main_hn():
+    cfg = qsconf.section("news").get("hackernews", {})
+    days = cfg.get("days", [1, 3, 7])
+    limit = int(cfg.get("limit", 30))
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        result = dict(zip(map(str, days), ex.map(lambda d: hn_top(d, limit), days)))
+    json.dump(result, sys.stdout, ensure_ascii=False)
+
+
 def main():
+    if sys.argv[1:] == ["hn"]:
+        return main_hn()
     cfg = qsconf.section("news")
     feeds = [f for f in cfg.get("feeds", []) if f.get("url")]
     per_feed = int(cfg.get("perFeed", 8))

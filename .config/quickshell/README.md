@@ -90,7 +90,7 @@ only the Python standard library (`/usr/bin/python3`).
 | Area | Source | Config |
 |---|---|---|
 | Weather | Open-Meteo (no key) via curl | `weather.latitude/longitude/name` |
-| News | RSS/Atom, `scripts/news.py` | `news.feeds[] {name, url, limit?}` |
+| News | RSS/Atom, `scripts/news.py`; Hacker News view: stories with the most points of the last 1/3/7 days (`news.py hn`, Algolia HN API), click = article, comment button = discussion | `news.feeds[] {name, url, limit?}`, `news.hackernews {days[], limit}` |
 | Weather location | `"location": "auto"`: IP geolocation (ipinfo.io / ipwho.is), hourly + on network change, cached | `weather.*` (fixed coordinates = fallback) |
 | Markets | Yahoo Finance chart API, `scripts/markets.py`. `symbol` = Yahoo ticker (`VWCE.DE`, `^GDAXI`, `BTC-EUR`, `EURUSD=X`), ISIN or WKN (resolved via OpenFIGI, Xetra preferred, cached in `~/.cache/quickshell/symbols.json`; check with `markets.py resolve A2PKXG`) | `markets.watchlist`, private: `markets.holdings[] {symbol, quantity, cost?}`, `markets.cash[] {name, amount}` or `{name, actual: "<account>"}` |
 | Crypto from Kraken | Private `Balance` API (key with only *Query Funds*), cached 15 min; coins (incl. staked/earn, e.g. `DOT.S`, `ETH.F`) become holdings priced via Kraken's public OHLC API, fiat becomes cash, dust below `minValue` (1 €) hidden; check with `markets.py kraken` | private: `kraken.apiKey` + `apiSecret` or `apiSecretCommand`, optional `cost {COIN: amount}`, `names`, `ignore[]`, `minValue`, `refreshMinutes` |

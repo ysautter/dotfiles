@@ -37,6 +37,7 @@ Singleton {
 
     // fonts
     readonly property string font: "NotoSansM Nerd Font Mono"
+    readonly property string readFont: "Noto Sans"   // proportional, for longer text (news)
     readonly property string iconFont: "Symbols Nerd Font"
     readonly property int fontSize: s(13)
     readonly property int iconSize: s(13)

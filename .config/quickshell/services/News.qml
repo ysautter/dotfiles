@@ -11,7 +11,14 @@ Singleton {
 
     property var feeds: []             // [{name, url, error, items: [{title, link, time, summary}]}]
     property date updated
-    readonly property bool busy: proc.running
+    readonly property bool busy: !!(proc.running || hnProc.running)
+
+    // top Hacker News stories by points: {"<days>": {error, items: [...]}}
+    property var hn: ({})
+    readonly property var hnDays: DashConfig.news.hackernews?.days ?? [1, 3, 7]
+    // remembered choices of the news tab
+    property alias view: seen.view         // hn | latest | source
+    property alias hnRange: seen.hnRange   // days
     readonly property var latest: {
         const all = [];
         for (const f of feeds) for (const i of f.items) all.push(Object.assign({ source: f.name }, i));
@@ -19,7 +26,10 @@ Singleton {
     }
     readonly property int unread: latest.filter(i => i.time > seen.lastSeen).length
 
-    function refresh() { if (!proc.running) proc.running = true; }
+    function refresh() {
+        if (!proc.running) proc.running = true;
+        if (!hnProc.running) hnProc.running = true;
+    }
     function markSeen() { seen.lastSeen = Math.floor(Date.now() / 1000); }
     function open(link) { HyprState.openUrl(link); }
 
@@ -36,6 +46,22 @@ Singleton {
         }
     }
 
+    Process {
+        id: hnProc
+        command: [DashConfig.python, DashConfig.script("news.py"), "hn"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    const next = JSON.parse(text);
+                    // keep the previous list when a refresh fails (offline)
+                    for (const d in next)
+                        if (next[d].error && root.hn[d]) next[d].items = root.hn[d].items;
+                    root.hn = next;
+                } catch (e) { console.warn("news hn:", e); }
+            }
+        }
+    }
+
     FileView {
         path: Quickshell.statePath("news.json")
         watchChanges: false
@@ -44,6 +70,8 @@ Singleton {
         JsonAdapter {
             id: seen
             property real lastSeen: 0
+            property string view: "hn"
+            property int hnRange: 3
         }
     }
 
