@@ -482,16 +482,25 @@ hl.bind("F11", exec("grim " .. shot .. ' && dunstify "Screenshot saved"'))
 ---- AUTOSTART ----
 -------------------
 
+-- Set by /usr/local/bin/scene-login on the tower (Home Assistant beamer buttons):
+-- login without a password, so the keyring stays locked. Skip the apps that would
+-- ask for it (or are just in the way of a game).
+local scene_login = os.getenv("SCENE_LOGIN") == "1"
+
 hl.on("hyprland.start", function()
-    hl.exec_cmd("nm-applet --indicator")
+    if not scene_login then
+        hl.exec_cmd("nm-applet --indicator")
+    end
     hl.exec_cmd("blueman-applet")
     hl.exec_cmd("xrdb -load ~/.Xresources")
     hl.exec_cmd("awww-daemon")
 
     hl.exec_cmd(term,      { workspace = "1 silent" })
-    hl.exec_cmd(browser,   { workspace = "2 silent" })
-    hl.exec_cmd(chat,      { workspace = "6 silent" })
-    hl.exec_cmd(mailer,    { workspace = "6 silent" })
+    if not scene_login then
+        hl.exec_cmd(browser,   { workspace = "2 silent" })
+        hl.exec_cmd(chat,      { workspace = "6 silent" })
+        hl.exec_cmd(mailer,    { workspace = "6 silent" })
+    end
 
     hl.exec_cmd("qs -n -d") -- quickshell (-n: never start a second instance) (~/.config/quickshell), auto-reloads on edit
 end)
