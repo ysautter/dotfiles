@@ -9,8 +9,9 @@ local function qs(args) return hl.dsp.exec_cmd("qs ipc call " .. args) end
 -- ---- OSD: brightness keys also tell quickshell to show the pop-up -----------
 hl.unbind("XF86MonBrightnessDown")
 hl.unbind("XF86MonBrightnessUp")
-hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("brightnessctl set 10%- && qs ipc call osd brightness"))
-hl.bind("XF86MonBrightnessUp",   hl.dsp.exec_cmd("brightnessctl set +10% && qs ipc call osd brightness"))
+-- locked: also work on the lock screen (the display can be dimmed to 0 %)
+hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("brightnessctl set 10%- && qs ipc call osd brightness"), { locked = true })
+hl.bind("XF86MonBrightnessUp",   hl.dsp.exec_cmd("brightnessctl set +10% && qs ipc call osd brightness"), { locked = true })
 
 -- ---- Ask pi: quick questions to the LLM (Ctrl+P inside switches the model) --
 hl.bind("SUPER + A", qs("pi toggle"))
