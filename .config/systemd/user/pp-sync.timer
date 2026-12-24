@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly Portfolio Performance sync to Nextcloud
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

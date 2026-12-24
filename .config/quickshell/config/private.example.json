@@ -43,6 +43,15 @@
     "encryptionPassword": "only if end-to-end encryption is on"
   },
 
+  "nextcloud": {
+    "_comment": "Portfolio Performance export (scripts/pp-sync.py); app password from Nextcloud > Settings > Security",
+    "url": "https://nc.sautter.dev/remote.php/dav/files/yannick/",
+    "username": "yannick",
+    "password": "app-password",
+    "file": "Markets.portfolio",
+    "filePassword": "optional - encrypts the file (AES-256)"
+  },
+
   "translate": {
     "email": "optional - raises the MyMemory daily quota",
     "deepl": { "apiKey": "optional, free keys end in :fx" },

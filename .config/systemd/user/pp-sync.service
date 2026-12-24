@@ -1,0 +1,16 @@
+[Unit]
+Description=Markets data -> Portfolio Performance file on Nextcloud (quickshell scripts/pp-sync.py)
+# the transaction ledger is local: only one machine may sync
+ConditionHost=yss3l*
+StartLimitIntervalSec=30min
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.config/quickshell/scripts/pp-sync.py
+TimeoutStartSec=600
+# e.g. no network yet after resume
+Restart=on-failure
+RestartSec=2min
+Nice=10
+UMask=0077
