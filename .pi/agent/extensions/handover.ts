@@ -32,7 +32,9 @@ interface Carry {
 }
 
 // Extensions are re-instantiated for the new session; globalThis survives.
-const shared: { carry?: Carry; disarm?: () => void } = ((globalThis as any).__piHandover ??= {});
+const shared: { carry?: Carry; disarm?: () => void; keepAlive?: ReturnType<typeof setInterval> } = ((
+	globalThis as any
+).__piHandover ??= {});
 
 const LOG = join(homedir(), ".pi/agent/handover.log");
 
@@ -44,16 +46,30 @@ function log(line: string) {
 	}
 }
 
+function stdinState(): string {
+	const s = process.stdin;
+	return `stdin: paused=${s.isPaused()} ended=${s.readableEnded} destroyed=${s.destroyed} raw=${s.isRaw} listeners=${s.listenerCount("data")}`;
+}
+
 /**
- * pi once exited right after the switch without a crash record (2026-12-23, cause unknown). Until the first
- * run of the new session has settled, log how pi exits and print how to continue. A "switch" line in the log
- * with neither "settled" nor "exit" after it means the process was killed hard.
+ * In long-running sessions pi sometimes quit in the middle of the switch with code 0 and nobody calling
+ * process.exit(): the event loop had run empty (2026-12-23, -27, -30; what drops the last handle is unknown).
+ * A referenced timer keeps the loop alive. It stays for the life of the process; pi quits via process.exit().
  */
-function armExitGuard(file?: string) {
+function keepAlive() {
+	shared.keepAlive ??= setInterval(() => {}, 60_000);
+}
+
+/**
+ * Until the first run of the new session has settled, log how pi exits and print how to continue. A stack
+ * without an "at exit" frame means the event loop ran empty. A "switch" line in the log with neither
+ * "settled" nor "exit" after it means the process was killed hard.
+ */
+function armExitGuard(hint: string) {
 	shared.disarm?.();
 	const onExit = (code: number) => {
-		log(`exit code=${code} before the first run settled\n${new Error("exit called from").stack}`);
-		if (file) process.stderr.write(`\nHandover interrupted. Continue with:\n  pi --session '${file}' 'Continue with the handover brief'\n`);
+		log(`exit code=${code} before the first run settled; ${stdinState()}\n${new Error("exit called from").stack}`);
+		process.stderr.write(`\nHandover interrupted. Continue with:\n  ${hint}\n`);
 	};
 	process.on("exit", onExit);
 	shared.disarm = () => {
@@ -164,7 +180,7 @@ export default function (pi: ExtensionAPI) {
 			setTimeout(() => {
 				if (shared.disarm !== disarm) return;
 				disarm();
-				log("settled");
+				log(`settled; ${stdinState()}`);
 			}, 5000).unref();
 		if (pending) pi.sendUserMessage(`/${SWITCH_COMMAND}`, { expandPromptTemplates: true });
 	});
@@ -194,20 +210,25 @@ export default function (pi: ExtensionAPI) {
 				model: ctx.model?.id,
 				thinking: pi.getThinkingLevel(),
 			};
-			log(`switch from ${oldFile}`);
+			log(`switch from ${oldFile}; ${stdinState()}`);
+			keepAlive();
+			// Until the new session exists, the brief is only in the old one.
+			armExitGuard(oldFile ? `pi --session '${oldFile}' /handover` : "pi --resume");
 			const result = await ctx.newSession({
 				parentSession: oldFile,
 				setup: async (sm) => {
 					// runs before session_start of the new session
 					carry.file = sm.getSessionFile();
 					shared.carry = carry;
-					armExitGuard(carry.file);
+					log(`new session ${carry.file}; ${stdinState()}`);
+					if (carry.file) armExitGuard(`pi --session '${carry.file}' 'Continue with the handover brief'`);
 					if (threads) sm.appendCustomEntry(THREADS_ENTRY, threads);
 				},
 				withSession: async (next) => {
 					await next.sendUserMessage(kickoff(brief, oldFile));
 				},
 			});
+			if (result.cancelled) shared.disarm?.();
 			if (result.cancelled) ctx.ui.notify("Handover cancelled: still in the old session", "warning");
 		},
 	});
